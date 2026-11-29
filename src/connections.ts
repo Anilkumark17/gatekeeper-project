@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { run, workspacePath } from './callers';
-import { isSourceFile, TOP_LEVEL } from './functions';
+import { isSourceFile, isTestFile, TOP_LEVEL } from './functions';
 import { CalleeSignature, CallerWindow, CallSite, ChangedFunction, Connections } from './types';
 
 const WINDOW_RADIUS = 8;
@@ -212,8 +212,14 @@ async function findCallees(root: string, fn: ChangedFunction): Promise<CalleeSig
   return [...callees.values()];
 }
 
-export async function buildConnections(root: string, fn: ChangedFunction, sites: CallSite[]): Promise<Connections> {
-  const windows = await callerWindows(root, sites.filter((site) => site.kind !== 'possible'));
+export async function buildConnections(
+  root: string,
+  fn: ChangedFunction,
+  sites: CallSite[],
+  includeTests = false,
+): Promise<Connections> {
+  const verified = sites.filter((site) => site.kind !== 'possible' && (includeTests || !isTestFile(site.file)));
+  const windows = await callerWindows(root, verified);
   // The sort is stable, so equal priorities stay in file and line order.
   windows.sort((a, b) => priority(a, fn) - priority(b, fn));
 

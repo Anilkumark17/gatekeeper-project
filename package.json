@@ -17,7 +17,17 @@
         "command": "gatekeeper.reviewChanges",
         "title": "GateKeeper: Review changes"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "GateKeeper",
+      "properties": {
+        "gatekeeper.includeTests": {
+          "type": "boolean",
+          "default": false,
+          "description": "Review changed functions in test files, and show callers from test files in caller windows."
+        }
+      }
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
@@ -27,13 +37,15 @@
     "lint": "eslint src",
     "test": "vscode-test"
   },
+  "dependencies": {
+    "typescript": "^6.0.3"
+  },
   "devDependencies": {
     "@types/vscode": "^1.146.0",
     "@types/mocha": "^10.0.10",
     "@types/node": "24.x",
     "typescript-eslint": "^8.61.1",
     "eslint": "^10.5.0",
-    "typescript": "^6.0.3",
     "@vscode/test-cli": "^0.0.15",
     "@vscode/test-electron": "^3.0.0"
   },

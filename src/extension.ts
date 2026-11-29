@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { findCallSites } from './callers';
 import { buildCards, renderCard, resolveCardTargets } from './cards';
 import { buildConnections } from './connections';
-import { isEntryPoint, mapHunksToFunctions, TOP_LEVEL } from './functions';
+import { isEntryPoint, isTestFile, mapHunksToFunctions, TOP_LEVEL } from './functions';
 import { getDiffHunks } from './git';
 import { ChangedFunction, Connections } from './types';
 
@@ -36,8 +36,14 @@ export function activate(context: vscode.ExtensionContext) {
       const keyOf = (fn: ChangedFunction) => `${fn.file}:${fn.startLine}-${fn.endLine}:${fn.name}`;
 
       const hunks = await timed('diff', () => getDiffHunks(root));
-      const functions = await timed('functions', () => mapHunksToFunctions(root, hunks));
-      if (functions.length === 0) {
+      const changedFunctions = await timed('functions', () => mapHunksToFunctions(root, hunks));
+      const includeTests = vscode.workspace.getConfiguration('gatekeeper', folder.uri).get('includeTests', false);
+      const functions = changedFunctions.filter((fn) => includeTests || !isTestFile(fn.file));
+      const skipped = changedFunctions.length - functions.length;
+      if (skipped > 0) {
+        output.appendLine(`Skipped ${skipped} changed entries in test files (gatekeeper.includeTests is off).`);
+      }
+      if (changedFunctions.length === 0) {
         output.appendLine('No code changes in source files.');
       }
       const connectionsStart = Date.now();
@@ -65,7 +71,7 @@ export function activate(context: vscode.ExtensionContext) {
           output.appendLine(`    ${verb} ${site.file}:${site.line}  (in ${site.callerName}${note})`);
         }
 
-        const connections = await timed('connections', () => buildConnections(root, fn, sites));
+        const connections = await timed('connections', () => buildConnections(root, fn, sites, includeTests));
         found.set(keyOf(fn), connections);
         const { callers, callees, omittedCallers } = connections;
         output.appendLine(`    caller windows: ${callers.length} shown, ${omittedCallers} omitted`);
@@ -92,7 +98,7 @@ export function activate(context: vscode.ExtensionContext) {
           const sites = target.name === TOP_LEVEL || target.name.endsWith(' callback')
             ? []
             : await timed('callers', () => findCallSites(root, target));
-          connections = await timed('connections', () => buildConnections(root, target, sites));
+          connections = await timed('connections', () => buildConnections(root, target, sites, includeTests));
         }
         const built = connections;
         for (const card of await timed('cards', () => buildCards(root, target, built, hunks))) {

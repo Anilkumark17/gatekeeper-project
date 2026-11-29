@@ -16,6 +16,10 @@ interface FunctionSymbol {
 export const TOP_LEVEL = '(top level)';
 const RETRY_DELAY_MS = 500;
 
+export function isTestFile(file: string): boolean {
+  return /(^|\/)(test|tests|__tests__)\//.test(file) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(file);
+}
+
 export function isSourceFile(file: string): boolean {
   return /\.(js|mjs|cjs|jsx|ts|tsx)$/.test(file)
     && !file.endsWith('.d.ts')

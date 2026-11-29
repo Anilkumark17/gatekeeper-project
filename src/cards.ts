@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { computeChangeFacts } from './facts';
 import { createSymbolLocator, isEntryPoint, TOP_LEVEL } from './functions';
 import { Card, CardKind, ChangedFunction, Connections, DiffHunk } from './types';
 
@@ -72,6 +73,15 @@ function markedCode(
     pushRemoved(document.lineCount + 1);
   }
   return output.join('\n');
+}
+
+// One side of the change, rebuilt from marked code: unchanged lines plus those with the given marker.
+function versionOf(functionCode: string, marker: '+' | '-'): string {
+  return functionCode
+    .split('\n')
+    .filter((line) => line[0] === ' ' || line[0] === marker)
+    .map((line) => line.slice(line.indexOf(' | ') + 3))
+    .join('\n');
 }
 
 function collectRemovals(hunks: DiffHunk[]): Map<number, string[]> {
@@ -179,12 +189,17 @@ export async function buildCards(
   };
   const functionCode = markedCode(document, segments, added, collectRemovals(removalHunks));
 
+  // Top-level code is not a function, so no facts are computed for it.
+  const changeFacts = fn.name === TOP_LEVEL
+    ? []
+    : computeChangeFacts(versionOf(functionCode, '-'), versionOf(functionCode, '+'), cardFunction.startLine);
+
   const card = (kind: CardKind, extra: Pick<Card, 'callers' | 'callees'>): Card => ({
     id: `${kind}:${fn.file}:${fn.name}`,
     kind,
     fn: cardFunction,
     functionCode,
-    changeFacts: [],
+    changeFacts,
     nfrLines: [],
     allowedLines: allowedLines(fn.file, shown, extra),
     ...extra,
@@ -205,6 +220,8 @@ export function renderCard(card: Card): string {
   const lines = [
     `CARD ${card.kind} ${card.id}`,
     `FUNCTION ${card.fn.name}  ${card.fn.file}:${card.fn.startLine}-${card.fn.endLine}`,
+    'CHANGE FACTS',
+    ...(card.changeFacts.length ? card.changeFacts.map((fact) => `- ${fact}`) : ['- none detected']),
     card.functionCode,
   ];
   if (card.kind === 'contract') {

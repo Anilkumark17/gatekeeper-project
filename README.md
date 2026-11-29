@@ -4,7 +4,7 @@ A VS Code extension for local review of changed code **and the code connected to
 
 A diff shows what changed, but not what depends on it. GateKeeper finds the changed functions, who calls them and what they call, so a reviewer can judge a change in context.
 
-> **Status: in development.** The context pipeline works: diff, changed functions, callers and callees. GateKeeper does **not review code yet**. It makes no model calls, and its own code makes no network requests.
+> **Status: in development.** The context pipeline works: diff, changed functions, callers, callees, change facts and review cards. GateKeeper does **not review code yet**. It makes no model calls, and its own code makes no network requests.
 
 ## Contents
 
@@ -23,9 +23,9 @@ flowchart TD
     A[git diff and untracked files] -->|DiffHunk| B[Map lines to functions]
     B -->|ChangedFunction| C[Find call sites]
     C -->|CallSite| D[Build caller windows and callee list]
-    D -->|Connections| E[Output channel]
-    D -.->|planned| F[Card builder]
-    F -.->|Card| G[Local Qwen model through Ollama]
+    D -->|Connections| F[Build cards and change facts]
+    F -->|Card| E[Output channel]
+    F -.->|planned| G[Local Qwen model through Ollama]
     G -.->|Finding| H[Verify and show findings]
 ```
 
@@ -36,7 +36,8 @@ flowchart TD
 | Find call sites | [src/callers.ts](src/callers.ts) | Implemented, [with gaps](#known-limitations) |
 | Build caller windows and callee list | [src/connections.ts](src/connections.ts) | Implemented, [with gaps](#known-limitations) |
 | Run the command and print results | [src/extension.ts](src/extension.ts) | Implemented |
-| Build cards | | Not started (types defined) |
+| Compute change facts | [src/facts.ts](src/facts.ts) | Implemented |
+| Build and print cards | [src/cards.ts](src/cards.ts) | Implemented |
 | Review cards with a local model | | Not started |
 | Verify and show findings | | Not started (types defined) |
 
@@ -92,6 +93,7 @@ In the **Extension Development Host** window:
    - It is a git repository with at least one commit.
    - It has JavaScript or TypeScript changes since that commit, staged or unstaged. New files count if git does not ignore them.
    - All files are saved.
+   If the project is already open in another VS Code window, close that window first. VS Code does not open the same folder twice.
 3. Press **Ctrl+Shift+P**, type `GateKeeper` and select **GateKeeper: Review changes**.
 4. Read the results in the **Output** panel, in the **GateKeeper** channel.
 
@@ -146,7 +148,7 @@ git commit -m "Initial commit"
 
 If `git commit` asks who you are, set `git config user.name` and `git config user.email` in this folder, then commit again before making the change.
 
-Open `gatekeeper-demo` in the Extension Development Host and run the command. Apart from the time, folder path and duration, the output should look like this:
+Open `gatekeeper-demo` in the Extension Development Host and run the command. Apart from the time, folder path and duration, the start of the output should look like this (review cards and a timing line follow):
 
 ```
 [<time>] Review started: <path>\gatekeeper-demo
@@ -208,6 +210,23 @@ src/users.js :: findUser (4-7)  changed: 5
 Connections found in 329 ms
 ```
 
+### Test files
+
+By default, changed functions in test files are skipped, and test files are left out of caller windows. The output reports how many entries were skipped. Set `gatekeeper.includeTests` to `true` to include them. The list of call sites, including `possible` ones, can still name test files when the setting is off.
+
+Test files are files under `test/`, `tests/` or `__tests__/`, and files named `*.test.*` or `*.spec.*`.
+
+### Cards
+
+After the per-function results, GateKeeper prints the review cards. A card is the unit that will be sent to the model. Each starts with `CARD <kind> <id>`, ends with `END CARD`, and is followed by an estimated token count (characters divided by 4). The id begins with the kind, so the kind appears twice in the heading.
+
+| Card | Contains | When it is built |
+|---|---|---|
+| `contract` | Function code, change facts, caller windows | The function has at least one verified caller window |
+| `inside` | Function code, change facts, callee signatures | Every card target with code to show |
+
+In card code, `+` marks an added line and `-` a removed line. The last line of a run is `Timing:`, with the time spent in each phase.
+
 Each function starts with `<file> :: <name> (<start>-<end>)  changed: <lines>`. `removed lines` replaces the numbers when the function has no added lines.
 
 | Line | Meaning |
@@ -237,7 +256,7 @@ Other failures that stop a run appear as `Error: <message>`. A failed language s
 
 - **Tracked files:** parses `git diff HEAD --unified=0`, which covers staged and unstaged changes. Each hunk body is read using the line counts in its header.
 - **Untracked files:** each file that git does not ignore becomes one hunk covering all its lines.
-- **Output:** `DiffHunk[]`, with current-file line numbers for added lines and a count of removed lines.
+- **Output:** `DiffHunk[]`, with current-file line numbers for added lines, plus the count and text of removed lines.
 
 ### 2. Changed functions: `mapHunksToFunctions`
 
@@ -281,6 +300,28 @@ The call hierarchy omitted method calls on untyped objects, such as `db.query()`
 
 **Possible callers** are returned separately in `possibleCallers`. They never appear in windows and are never meant to reach the model.
 
+### 5. Cards: `resolveCardTargets` and `buildCards`
+
+- **Targets:** an inline callback is merged into its enclosing function, so the function gets one set of cards. A framework entry point, or a callback with no enclosing function, stands alone.
+- **Code:** the current function with removed lines inserted. Top-level code shows the changed lines with 3 lines of context, and gets only an `inside` card with no callers or callees.
+- **Allowed lines:** each card records which file lines a future finding may cite. `nfrLines` is empty for now.
+- **Duplicate ids:** the start line is appended.
+
+### 6. Change facts: `computeChangeFacts`
+
+The old and new versions of a function are parsed with the TypeScript compiler API. Up to 8 facts are reported:
+
+- new function
+- renamed or replaced function
+- changed parameters
+- became async, or stopped being async
+- new `null` or `undefined` return path
+- new `catch` block that swallows the error
+- fields gained or lost in returned object literals (not compared when spread is used)
+- new `throw`
+
+`none detected` does **not** mean that behaviour is unchanged. It is also shown for top-level code, which is not analysed, and when a version cannot be parsed.
+
 ## Engineering decisions
 
 | Decision | Reason | Trade-off |
@@ -295,7 +336,7 @@ The call hierarchy omitted method calls on untyped objects, such as `db.query()`
 | Cap windows at 3, with 8 lines of context | Bounds input size | Some callers are left out, and the count is reported |
 | Run git with `execFile` and no shell | Avoids shell quoting problems | Requires git on `PATH` |
 | Fix git settings on the command line | User settings for color, external diff and path prefixes cannot break parsing | Longer command |
-| Plain `tsc`, no bundler or runtime dependencies | Simple build with a small dependency surface | Some parsing is done with regular expressions |
+| Plain `tsc`, no bundler, with `typescript` as the only runtime dependency | Change facts come from a real parser, and the build stays simple | Caller and import filtering still use regular expressions |
 
 ## Known limitations
 
@@ -314,6 +355,13 @@ The call hierarchy omitted method calls on untyped objects, such as `db.query()`
 - Signatures for external calls are whole lines, so two calls on one line show the same text twice.
 - An external signature can be misleading. For a default value such as `globalThis.fetch`, it shows the function's declaration line.
 - Unresolved plain calls such as `helper()` can be missing. The untyped fallback covers only `something.method()` calls.
+
+- A function's own declaration line can be listed as an external callee. So can a local line such as `const data = await res.json();`.
+
+### Cards
+
+- Large functions are included whole. In a run on a real project, one card was about 1,000 tokens, and the same function code appeared in both its `contract` and `inside` cards.
+- A nested function such as a local arrow can get its own cards in addition to those of its enclosing function.
 
 ### Changes and functions
 
@@ -343,6 +391,8 @@ src/
   functions.ts    DiffHunk[] -> ChangedFunction[]
   callers.ts      ChangedFunction -> CallSite[]
   connections.ts  CallSite[] -> Connections
+  facts.ts        old and new function text -> change facts
+  cards.ts        ChangedFunction and Connections -> Card[]
   types.ts        shared data contracts
 ```
 
@@ -358,14 +408,49 @@ Keep secrets in `.env`. It is excluded by `.gitignore` and `.vscodeignore`. The 
 ### Testing so far
 
 - `npm run compile` passes.
-- Pipeline behaviour was checked manually on temporary repositories: an Express-style sample, a five-caller sample for the window limit, and a copy of a real CommonJS project.
+- On 2026-11-29, the command completed on uncommitted changes in a CommonJS LLM gateway project and printed cards. It skipped 15 changed entries in test files. Phase times: diff 2.1 s, functions 8.8 s, callers 14.4 s, connections 0.9 s, cards 0.1 s. The accuracy of every caller, callee and fact was not checked.
+- Earlier pipeline behaviour (up to caller windows and callees) was checked manually on temporary repositories: an Express-style sample, a five-caller sample for the window limit, and a copy of a real CommonJS project.
 - Caller and callee checks ran the compiled command in an isolated VS Code extension host. Its output was captured through a substitute output channel.
 - Priority between different kinds of caller window has not been tested.
 - These checks are **not** saved as automated tests. `npm run lint` and `npm test` were not part of them.
 
+### Metrics
+
+From one run on 2026-11-29 against uncommitted changes in a CommonJS LLM gateway project. These figures are a single sample, not a benchmark. They measure size and speed, not accuracy.
+
+| Coverage | Value |
+|---|---|
+| Source files with listed changes | 5 |
+| Changed entries listed | 14 |
+| Changed entries skipped in test files | 15 |
+| Verified call sites in the per-function results | 5 (4 `called from`, 1 `used at`) |
+| `possible` call sites in the per-function results | 7 |
+| Caller windows in the per-function results | 4 shown, 0 omitted |
+
+The call site and window counts leave out lookups made only while building cards, such as those for the nested function `g`.
+
+| Cards | Count | Estimated tokens |
+|---|---|---|
+| `contract` | 4 | 2,619 |
+| `inside` | 10 | 3,648 |
+| **Total** | **14** | **6,267** |
+
+Cards ranged from about 105 to 1,021 tokens, with a mean of about 448. Estimates are characters divided by 4, not a model tokenizer's count.
+
+| Phase | Time | Share |
+|---|---|---|
+| Caller lookup | 14,351 ms | 54.6% |
+| Function mapping | 8,762 ms | 33.4% |
+| Diff | 2,141 ms | 8.2% |
+| Connections | 871 ms | 3.3% |
+| Cards | 143 ms | 0.5% |
+| **Sum of phases** | **26,268 ms** | **100%** |
+
+Precision, recall and the accuracy of change facts have not been measured.
+
 ### Next steps
 
-1. Build cards from `ChangedFunction` and `Connections`, including change facts and the lines a finding may cite.
-2. Send each card to a local Qwen model through Ollama.
+1. Send each card to a local Qwen model through Ollama.
+2. Fill in `nfrLines`.
 3. Verify each finding's quoted code and line number before showing it.
 4. Turn the manual checks into automated tests.
