@@ -68,21 +68,24 @@ function parseDiff(diff: string): DiffHunk[] {
     let newLine = newStart;
     const addedLines: number[] = [];
     let removedCount = 0;
+    const removedText: string[] = [];
 
     // Consume the body by the header counts, so content such as "++ x" is not read as a header.
     while ((oldLeft > 0 || newLeft > 0) && i + 1 < lines.length) {
-      const marker = lines[++i][0];
+      const body = lines[++i];
+      const marker = body[0];
       if (marker === '+') {
         addedLines.push(newLine++);
         newLeft--;
       } else if (marker === '-') {
         removedCount++;
+        removedText.push(body.slice(1).replace(/\r$/, ''));
         oldLeft--;
       }
       // Anything else is "\ No newline at end of file".
     }
 
-    hunks.push({ file, newStart, newCount, addedLines, removedCount, untracked: false });
+    hunks.push({ file, newStart, newCount, addedLines, removedCount, removedText, untracked: false });
   }
 
   return hunks;
@@ -109,6 +112,7 @@ async function untrackedHunks(root: string): Promise<DiffHunk[]> {
       newCount: count,
       addedLines: Array.from({ length: count }, (_, index) => index + 1),
       removedCount: 0,
+      removedText: [],
       untracked: true,
     });
   }

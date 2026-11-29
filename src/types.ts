@@ -66,6 +66,7 @@ export interface DiffHunk {
   newCount: number; // 0 when the hunk only removes lines
   addedLines: number[]; // exact current-file line numbers of + lines
   removedCount: number; // number of - lines
+  removedText: string[]; // text of each - line, in order
   untracked: boolean; // true for files git does not track yet
 }
 

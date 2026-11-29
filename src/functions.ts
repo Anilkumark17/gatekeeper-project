@@ -94,6 +94,48 @@ function innermost(functions: FunctionSymbol[], line: number): FunctionSymbol | 
   return best;
 }
 
+// Route handlers such as "router.get('/x') callback" are called by the framework.
+export function isEntryPoint(name: string): boolean {
+  return name.endsWith(' callback') && /^(router|app|server)\.(get|post|put|patch|delete|all|use)\(/.test(name);
+}
+
+// A function found around a range of lines.
+export interface EnclosingFunction {
+  name: string;
+  startLine: number;
+  endLine: number;
+  namePosition: { line: number; character: number };
+}
+
+// Returns a lookup for the innermost accepted function that contains the 1-based lines. Multi-line functions are preferred; one-line arrows are used if there is none.
+export function createSymbolLocator(): (
+  uri: vscode.Uri,
+  startLine: number,
+  endLine: number,
+  accept: (name: string) => boolean,
+) => Promise<EnclosingFunction | undefined> {
+  const cache = new Map<string, FunctionSymbol[][]>();
+  return async (uri, startLine, endLine, accept) => {
+    let lists = cache.get(uri.toString());
+    if (!lists) {
+      const document = await vscode.workspace.openTextDocument(uri);
+      const symbols = await loadSymbols(uri);
+      lists = [collectFunctions(symbols, document), collectFunctions(symbols, document, true)];
+      cache.set(uri.toString(), lists);
+    }
+    for (const functions of lists) {
+      const candidates = functions.filter((candidate) => accept(candidate.name)
+        && candidate.startLine <= startLine && candidate.endLine >= endLine);
+      const best = innermost(candidates, startLine);
+      if (best) {
+        const { name, namePosition } = best;
+        return { name, namePosition, startLine: best.startLine, endLine: best.endLine };
+      }
+    }
+    return undefined;
+  };
+}
+
 // Returns a lookup for the name of the function around a 1-based line. Symbols are cached per file.
 export function createFunctionLocator(): (uri: vscode.Uri, line: number) => Promise<string> {
   const cache = new Map<string, FunctionSymbol[]>();

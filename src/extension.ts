@@ -1,11 +1,10 @@
 import * as vscode from 'vscode';
 import { findCallSites } from './callers';
+import { buildCards, renderCard, resolveCardTargets } from './cards';
 import { buildConnections } from './connections';
-import { mapHunksToFunctions, TOP_LEVEL } from './functions';
+import { isEntryPoint, mapHunksToFunctions, TOP_LEVEL } from './functions';
 import { getDiffHunks } from './git';
-
-// Route handlers such as "router.get('/x') callback" are called by the framework.
-const ENTRY_POINT = /^(router|app|server)\.(get|post|put|patch|delete|all|use)\(/;
+import { ChangedFunction, Connections } from './types';
 
 export function activate(context: vscode.ExtensionContext) {
   const output = vscode.window.createOutputChannel('GateKeeper');
@@ -22,8 +21,22 @@ export function activate(context: vscode.ExtensionContext) {
     output.appendLine(`[${new Date().toLocaleTimeString()}] Review started: ${folder.uri.fsPath}`);
 
     try {
-      const hunks = await getDiffHunks(folder.uri.fsPath);
-      const functions = await mapHunksToFunctions(folder.uri.fsPath, hunks);
+      const root = folder.uri.fsPath;
+      const timing = { diff: 0, functions: 0, callers: 0, connections: 0, cards: 0 };
+      const timed = async <T>(phase: keyof typeof timing, work: () => Promise<T>): Promise<T> => {
+        const start = Date.now();
+        try {
+          return await work();
+        } finally {
+          timing[phase] += Date.now() - start;
+        }
+      };
+      // Connections already built while printing, reused for the cards.
+      const found = new Map<string, Connections>();
+      const keyOf = (fn: ChangedFunction) => `${fn.file}:${fn.startLine}-${fn.endLine}:${fn.name}`;
+
+      const hunks = await timed('diff', () => getDiffHunks(root));
+      const functions = await timed('functions', () => mapHunksToFunctions(root, hunks));
       if (functions.length === 0) {
         output.appendLine('No code changes in source files.');
       }
@@ -37,12 +50,12 @@ export function activate(context: vscode.ExtensionContext) {
           continue;
         }
         if (fn.name.endsWith(' callback')) {
-          output.appendLine(ENTRY_POINT.test(fn.name)
+          output.appendLine(isEntryPoint(fn.name)
             ? '    entry point: called by the framework'
             : '    inline callback: reviewed with its enclosing function');
           continue;
         }
-        const sites = await findCallSites(folder.uri.fsPath, fn);
+        const sites = await timed('callers', () => findCallSites(root, fn));
         if (sites.length === 0) {
           output.appendLine('    no callers found');
         }
@@ -52,7 +65,9 @@ export function activate(context: vscode.ExtensionContext) {
           output.appendLine(`    ${verb} ${site.file}:${site.line}  (in ${site.callerName}${note})`);
         }
 
-        const { callers, callees, omittedCallers } = await buildConnections(folder.uri.fsPath, fn, sites);
+        const connections = await timed('connections', () => buildConnections(root, fn, sites));
+        found.set(keyOf(fn), connections);
+        const { callers, callees, omittedCallers } = connections;
         output.appendLine(`    caller windows: ${callers.length} shown, ${omittedCallers} omitted`);
         for (const window of callers) {
           output.appendLine(`      --- ${window.file} ${window.startLine}-${window.endLine}`);
@@ -67,6 +82,31 @@ export function activate(context: vscode.ExtensionContext) {
       if (functions.length > 0) {
         output.appendLine(`Connections found in ${Date.now() - connectionsStart} ms`);
       }
+
+      const targets = await timed('cards', () => resolveCardTargets(root, functions));
+      const cardIds = new Set<string>();
+      for (const target of targets) {
+        let connections = found.get(keyOf(target));
+        if (!connections) {
+          // An enclosing function that was not listed itself, or code with nothing to look up.
+          const sites = target.name === TOP_LEVEL || target.name.endsWith(' callback')
+            ? []
+            : await timed('callers', () => findCallSites(root, target));
+          connections = await timed('connections', () => buildConnections(root, target, sites));
+        }
+        const built = connections;
+        for (const card of await timed('cards', () => buildCards(root, target, built, hunks))) {
+          // Findings refer to cards by id, so same-named functions in one file get the start line added.
+          if (cardIds.has(card.id)) {
+            card.id = `${card.id}:${card.fn.startLine}`;
+          }
+          cardIds.add(card.id);
+          const text = renderCard(card);
+          output.appendLine(text);
+          output.appendLine(`    ~${Math.ceil(text.length / 4)} tokens`);
+        }
+      }
+      output.appendLine(`Timing: ${Object.entries(timing).map(([phase, ms]) => `${phase} ${ms} ms`).join(' | ')}`);
     } catch (error) {
       output.appendLine(`Error: ${error instanceof Error ? error.message : String(error)}`);
     }
